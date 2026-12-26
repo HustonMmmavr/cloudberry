@@ -11,8 +11,6 @@ DATA = test_mcxt_mem_tracker--1.0.sql
 
 REGRESS = test_mcxt_mem_tracker
 
-installcheck: install
-
 ifdef USE_PGXS
 PG_CONFIG = pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
@@ -23,3 +21,5 @@ top_builddir = ../../../..
 include $(top_builddir)/src/Makefile.global
 include $(top_srcdir)/contrib/contrib-global.mk
 endif
+
+installcheck: install

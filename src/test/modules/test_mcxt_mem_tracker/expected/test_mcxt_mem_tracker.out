@@ -17,3 +17,21 @@ select * from check_rebind();
  t
 (1 row)
 
+select * from check_mcxt_set_peak_space();
+ check_mcxt_set_peak_space 
+---------------------------
+ t
+(1 row)
+
+select * from check_no_double_substraction();
+ check_no_double_substraction 
+------------------------------
+ t
+(1 row)
+
+select * from check_accuracy_peak_usage_aggregation();
+ check_accuracy_peak_usage_aggregation 
+---------------------------------------
+ t
+(1 row)
+

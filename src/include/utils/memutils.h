@@ -224,10 +224,6 @@ extern MemoryContext GenerationContextCreate(MemoryContext parent,
 											 Size initBlockSize,
 											 Size maxBlockSize);
 
-/* this function should be only called by MemoryContextSetParent() */
-extern void AllocSetTransferAccounting(MemoryContext context,
-									   MemoryContext new_parent);
-
 /*
  * Recommended default alloc parameters, suitable for "ordinary" contexts
  * that might hold quite a lot of data.

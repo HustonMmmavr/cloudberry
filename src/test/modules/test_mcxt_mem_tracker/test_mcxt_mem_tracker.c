@@ -28,6 +28,9 @@ PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(check_rebind);
 PG_FUNCTION_INFO_V1(check_peak_usage_propagation);
 PG_FUNCTION_INFO_V1(check_alloc_and_free_for_context_types);
+PG_FUNCTION_INFO_V1(check_mcxt_set_peak_space);
+PG_FUNCTION_INFO_V1(check_no_double_substraction);
+PG_FUNCTION_INFO_V1(check_accuracy_peak_usage_aggregation);
 
 #define ASetNew(parent, name) \
 	AllocSetContextCreate(parent, name, \
@@ -36,11 +39,15 @@ PG_FUNCTION_INFO_V1(check_alloc_and_free_for_context_types);
 		ALLOCSET_DEFAULT_INITSIZE)
 
 /* test helpers */
+
+/* this function should be called only after context creation */
 static void
 start_peak_usage_and_validate(MemoryContext cxt, Size expected_size)
 {
 	MemoryContextDeclareAccountingRoot(cxt);
-	Assert(cxt->mem_allocated > 0);
+	/* Slab ctor does't change mem_allocated */
+	if (!IsA(cxt, SlabContext))
+		Assert(cxt->mem_allocated > 0);
 	Assert(cxt->memTracker != NULL);
 	Assert(cxt->memTracker->owner == cxt);
 	Assert(cxt->memTracker->currentUsage == expected_size);
@@ -107,6 +114,17 @@ check_alloc_and_free(MemoryContext cxt)
 	(void) ptrBig1;
 }
 
+static void
+check_no_assert_mcxt_delete(MemoryContext cxt, Size size)
+{
+	int			times = 5;
+
+	for (int i = 0; i < times; i++)
+		MemoryContextAlloc(cxt, size);
+
+	MemoryContextDelete(cxt);
+}
+
 /* tests */
 Datum
 check_peak_usage_propagation(PG_FUNCTION_ARGS)
@@ -155,7 +173,7 @@ check_peak_usage_propagation(PG_FUNCTION_ARGS)
 	 * propagated
 	 */
 	MemoryContextReset(mid);
-	Assert(mid->memTracker->owner == mid); /* dummy check */
+	Assert(mid->memTracker->owner == mid);	/* dummy check */
 	Assert(topTracker->peakUsage == prevPeak);
 	Assert(topTracker->currentUsage == top->mem_allocated + mid->mem_allocated);
 	Assert(topTracker->currentUsage < topTracker->peakUsage);
@@ -173,6 +191,58 @@ check_alloc_and_free_for_context_types(PG_FUNCTION_ARGS)
 
 	check_alloc_and_free(aset);
 	check_alloc_and_free(gen);
+
+	/*
+	 * check_alloc_and_free cannot be used for a Slab context because Slab
+	 * only allocates fixed-size chunks.
+	 */
+	{
+#define NUM_BLOCKS 6
+		void	   *arr[NUM_BLOCKS];
+		int			prev;
+		const Size	chnkSz = 3500;	/* two chunks per slab block */
+		MemoryContext slab = SlabContextCreate(NULL, "slab", SLAB_DEFAULT_BLOCK_SIZE, chnkSz);
+
+		start_peak_usage_and_validate(slab, 0);
+
+		MemoryContextAlloc(slab, chnkSz);
+		Assert(slab->mem_allocated > 0);
+		Assert(slab->mem_allocated == slab->memTracker->currentUsage);
+		Assert(slab->mem_allocated == slab->memTracker->peakUsage);
+
+		prev = slab->mem_allocated;
+
+		/* check nothnig change at second allocation - no block allocated */
+		MemoryContextAlloc(slab, chnkSz);
+		Assert(slab->mem_allocated == prev);
+
+		/* Perform multiple allocations to create new blocks internally */
+		for (int i = 0; i < NUM_BLOCKS; i++)
+			arr[i] = MemoryContextAlloc(slab, chnkSz);
+		Assert(slab->mem_allocated > prev);
+		Assert(slab->mem_allocated == slab->memTracker->currentUsage);
+		Assert(slab->mem_allocated == slab->memTracker->peakUsage);
+		prev = slab->memTracker->peakUsage;
+
+		/*
+		 * SlabFree only releases memory back to the OS in specific cases.
+		 * This test intentionally does not trigger it to avoid flakines
+		 */
+		for (int i = 0; i < NUM_BLOCKS; i++)
+			pfree(arr[i]);
+
+		Assert(slab->mem_allocated == prev);
+		Assert(slab->memTracker->currentUsage == prev);
+		Assert(slab->memTracker->peakUsage == prev);
+
+		MemoryContextReset(slab);
+		Assert(slab->mem_allocated == 0);
+		Assert(slab->mem_allocated == slab->memTracker->currentUsage);
+		Assert(slab->mem_allocated < slab->memTracker->peakUsage);
+
+		MemoryContextDelete(slab);
+#undef NUM_BLOCKS
+	}
 
 	MemoryContextDelete(aset);
 	MemoryContextDelete(gen);
@@ -447,6 +517,139 @@ check_rebind(PG_FUNCTION_ARGS)
 		MemoryContextDelete(shortLived);
 		MemoryContextDelete(cache);
 	}
+
+	PG_RETURN_BOOL(true);
+}
+
+Datum
+check_mcxt_set_peak_space(PG_FUNCTION_ARGS)
+{
+	MemoryContext root = ASetNew(NULL, "root");
+	MemoryContext child = ASetNew(root, "child");
+	void	   *ptr;
+	Size		prevRootPeak,
+				childPeakAtStart,
+				prevChildPeak;
+
+	start_peak_usage_and_validate(root, root->mem_allocated + child->mem_allocated);
+	start_peak_usage_and_validate(child, child->mem_allocated);
+	Assert(child->memTracker->peakUsage == child->memTracker->currentUsage);
+	prevRootPeak = root->memTracker->peakUsage;
+	childPeakAtStart = child->memTracker->peakUsage;
+	prevChildPeak = child->memTracker->peakUsage;
+
+	/* perform a big allocation, so it can be freed by OS */
+	ptr = MemoryContextAlloc(child, 10 * 1024 * 1024);
+	Assert(prevRootPeak < root->memTracker->peakUsage);
+	Assert(childPeakAtStart < child->memTracker->peakUsage);
+	prevChildPeak = child->memTracker->peakUsage;
+	prevRootPeak = root->memTracker->peakUsage;
+
+	pfree(ptr);
+	Assert(child->memTracker->currentUsage == childPeakAtStart);
+	Assert(child->memTracker->peakUsage == prevChildPeak);
+	Assert(root->memTracker->peakUsage == prevRootPeak);
+
+	MemoryContextSetPeakSpace(child, 1);
+	Assert(child->memTracker->peakUsage > 1);
+	Assert(child->memTracker->peakUsage == childPeakAtStart);
+	Assert(root->memTracker->peakUsage == prevRootPeak);
+
+	MemoryContextDelete(root);
+
+	PG_RETURN_BOOL(true);
+}
+
+Datum
+check_no_double_substraction(PG_FUNCTION_ARGS)
+{
+	Size		toAlloc = 3096;
+
+	check_no_assert_mcxt_delete(
+								ASetNew(NULL, "aset"), toAlloc
+		);
+	check_no_assert_mcxt_delete(
+								GenerationContextCreate(NULL, "gen", ALLOCSET_DEFAULT_SIZES), toAlloc
+		);
+	check_no_assert_mcxt_delete(
+								SlabContextCreate(NULL, "slab", SLAB_DEFAULT_BLOCK_SIZE, toAlloc), toAlloc
+		);
+
+	PG_RETURN_BOOL(true);
+}
+
+Datum
+check_accuracy_peak_usage_aggregation(PG_FUNCTION_ARGS)
+{
+	MemoryContext root = ASetNew(NULL, "root");
+	MemoryContext child1 = ASetNew(root, "child1");
+	MemoryContext child2 = ASetNew(root, "child2");
+	int			child1Peak,
+				child2Peak,
+				rootPeak;
+	void	   *ptr1,
+			   *ptr2,
+			   *ptr3;
+
+	/* Initialize root and sibling contexts as memory accounting root */
+	rootPeak = root->mem_allocated + child1->mem_allocated + child2->mem_allocated;
+	start_peak_usage_and_validate(root, rootPeak);
+	start_peak_usage_and_validate(child1, child1->mem_allocated);
+	start_peak_usage_and_validate(child2, child2->mem_allocated);
+	child1Peak = child1->memTracker->peakUsage;
+	child2Peak = child2->memTracker->peakUsage;
+
+	/*
+	 * Allocate larger block at child1 and check that peak updated for both
+	 * child1 and root context
+	 */
+	ptr1 = MemoryContextAlloc(child1, 1024 * 1024);
+	Assert(child1Peak < child1->memTracker->peakUsage);
+	Assert(child1->memTracker->peakUsage == child1->memTracker->currentUsage);
+	Assert(rootPeak < root->memTracker->peakUsage);
+	Assert(root->memTracker->peakUsage ==
+		   root->mem_allocated +
+		   child1->memTracker->peakUsage + child2->memTracker->peakUsage
+		);
+	rootPeak = root->memTracker->peakUsage;
+	child1Peak = child1->memTracker->peakUsage;
+
+	/*
+	 * Allocate larger block at child2 and check that peak updated for both
+	 * child2 and root context
+	 */
+	ptr2 = MemoryContextAlloc(child2, 2 * 1024 * 1024);
+	Assert(child2Peak < child2->memTracker->peakUsage);
+	Assert(child2->memTracker->currentUsage == child2->memTracker->peakUsage);
+	Assert(rootPeak < root->memTracker->peakUsage);
+	Assert(root->memTracker->peakUsage ==
+		   root->mem_allocated +
+		   child1->memTracker->peakUsage + child2->memTracker->peakUsage
+		);
+	rootPeak = root->memTracker->peakUsage;
+	child2Peak = child2->memTracker->peakUsage;
+
+	/*
+	 * remove larger block and check that current usage for child2 decreased
+	 * while peak for both root and child2 remains unchanged
+	 */
+	pfree(ptr2);
+	Assert(child2->memTracker->peakUsage == child2Peak);
+	Assert(child2->memTracker->currentUsage < child2Peak);
+	Assert(root->memTracker->peakUsage == rootPeak);
+
+	/*
+	 * perform another large allocation at child1 and check it's peak updated
+	 */
+	ptr3 = MemoryContextAlloc(child1, 1512 * 1024);
+	Assert(child1->memTracker->peakUsage > child1Peak);
+	child1Peak = child1->memTracker->peakUsage;
+
+	/* check that root peak was not updated */
+	Assert(root->memTracker->peakUsage == rootPeak);
+	Assert(rootPeak < child1Peak + child2Peak);
+
+	MemoryContextDelete(root);
 
 	PG_RETURN_BOOL(true);
 }

@@ -2049,6 +2049,14 @@ pchomp(const char *in)
 /*
  * MemoryContextDeclareAccountingRoot
  *		Initialize the memory allocator tracker for given context (idempotent).
+ *
+ *      Note: Accuracy limitations: Different memory context types initialize
+ *      mem_allocated differently in their constructors. AllocSet sets
+ *      mem_allocated to the full block size requested from the OS,
+ *      GenerationContext excludes its header size (OS request size minus header),
+ *      and Slab does not update mem_allocated at construction time at all. We
+ *      leave these constructors unchanged to avoid introducing unnecessary diffs
+ *      against upstream PostgreSQL.
  */
 void
 MemoryContextDeclareAccountingRoot(MemoryContext context)
@@ -2073,6 +2081,8 @@ MemoryContextDeclareAccountingRoot(MemoryContext context)
  * MemoryContextGetPeakSpace
  *      Return peak number of bytes occupied by context and all its descendants.
  *      Context has to own tracker
+ *
+ *      Note: See notes at MemoryContextDeclareAccountingRoot
  */
 Size
 MemoryContextGetPeakSpace(MemoryContext context)
@@ -2099,8 +2109,11 @@ MemoryContextSetPeakSpace(MemoryContext context, Size nbytes)
 	MemoryContextIsValidTrackerOwner(context);
 
 	oldPeak = context->memTracker->peakUsage;
+	/*
+	 * Each tracker maintains its own historical peak independently, so
+	 * propagation to parents is redundant
+	 */
 	context->memTracker->peakUsage = Max(context->memTracker->currentUsage, nbytes);
-	/* TODO FIXME: should we propagate the diff oldPeak with new peak value to parents? */
 
 	return oldPeak;
 }
@@ -2109,6 +2122,9 @@ MemoryContextSetPeakSpace(MemoryContext context, Size nbytes)
  * MemoryContextGetCurrentSpace
  *      Return current number of bytes occupied by context and all its descendants.
  *      Context has to own tracker
+ *
+ *      Note: See notes at MemoryContextDeclareAccountingRoot
+ *
  */
 Size
 MemoryContextGetCurrentSpace(MemoryContext context)
